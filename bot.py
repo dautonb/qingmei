@@ -36,7 +36,8 @@ def env(name, default=""):
 
 TELEGRAM_BOT_TOKEN = env("TELEGRAM_BOT_TOKEN")
 CHAT_ID = env("CHAT_ID")
-NVIDIA_API_KEY = env("NVIDIA_API_KEY")          # Khóa NVIDIA NIM (dạng "nvapi-..."), tạo ở build.nvidia.com
+OPENROUTER_API_KEY = env("OPENROUTER_API_KEY")   # Nhà cung cấp AI chính
+DEEPSEEK_API_KEY = env("DEEPSEEK_API_KEY")       # Dự phòng khi OpenRouter lỗi
 STATE_REPO = env("STATE_REPO")                  # Dạng "ten-github/linh-bot-data" (repo RIÊNG TƯ)
 STATE_REPO_TOKEN = env("STATE_REPO_TOKEN")      # Token quyền Contents: Read and write cho repo đó
 
@@ -61,28 +62,10 @@ PROACTIVE_INSTRUCTION = env("PROACTIVE_INSTRUCTION", DEFAULT_PROACTIVE_INSTRUCTI
 # ============================================================
 # HẰNG SỐ HỆ THỐNG
 # ============================================================
-NIM_URL = env("NIM_URL", "https://openrouter.ai/api/v1/chat/completions")   # NVIDIA NIM, tương thích OpenAI
-
-
-def parse_extra_body(raw):
-    """LLM_EXTRA_BODY: JSON dạng {"<model>": {...tham số thêm...}}. Sai định dạng thì bỏ qua."""
-    if not raw:
-        return {}
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-# Chuỗi model: model đầu là model chính, các model sau là dự phòng (lỗi HTTP / timeout / trả lời vô nghĩa
-# thì tự chuyển sang model kế tiếp). Đổi bằng biến LLM_MODELS (cách nhau bằng dấu phẩy)
-# hoặc lệnh /model ngay trên Telegram (không cần sửa code).
-DEFAULT_MODELS = ["upstage/solar-mini-4-5"]
-MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-:]+$")   # dạng "nhà-cung-cấp/tên-model"
-LLM_MODELS = [m for m in re.split(r"[,\s]+", env("LLM_MODELS")) if MODEL_ID_PATTERN.match(m)] or DEFAULT_MODELS
-LLM_MAX_TOKENS = int(env("LLM_MAX_TOKENS", "2048"))   # Model có bước suy nghĩ tốn token cho phần nghĩ -> để dư
-LLM_EXTRA_BODY = parse_extra_body(env("LLM_EXTRA_BODY"))   # Tham số riêng cho từng model (nếu cần)
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_MODEL = env("OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash")
+DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
+DEEPSEEK_MODEL = env("DEEPSEEK_MODEL", "deepseek-flash")   # "deepseek-chat" đã bị ngừng từ 24/07/2026
 GH_API = "https://api.github.com"
 STATE_FILE = "state.json"    # Tên file lưu bộ nhớ trong repo riêng tư
 
@@ -96,7 +79,7 @@ MAX_RETRY_PER_UPDATE = 3     # Một tin nhắn lỗi tối đa 3 lần thì b�
 PROACTIVE_ENABLED = True
 PROACTIVE_MIN_IDLE = 1 * 1800
 PROACTIVE_MAX_IDLE = 1 * 4800
-MAX_UNANSWERED_PROACTIVE = 20000     # Nhắn trước tối đa 2 tin liên tiếp nếu chưa được trả lời
+MAX_UNANSWERED_PROACTIVE = 2000     # Nhắn trước tối đa 2 tin liên tiếp nếu chưa được trả lời
 QUIET_START_HOUR = 0             # Không nhắn trước từ 0h...
 QUIET_END_HOUR = 7               # ...đến 7h sáng (theo TZ_OFFSET_HOURS)
 PROACTIVE_RETRY_DELAY = 60
@@ -110,7 +93,7 @@ class RedactFormatter(logging.Formatter):
 
     def format(self, record):
         text = super().format(record)
-        for secret in (TELEGRAM_BOT_TOKEN, NVIDIA_API_KEY, STATE_REPO_TOKEN):
+        for secret in (TELEGRAM_BOT_TOKEN, OPENROUTER_API_KEY, DEEPSEEK_API_KEY, STATE_REPO_TOKEN):
             if secret:
                 text = text.replace(secret, "***")
         return text
@@ -136,7 +119,6 @@ store = {
     "last_user": 0.0,    # Lần cuối chủ nhân nhắn
     "last_event": 0.0,   # Lần cuối có tương tác (chủ nhân nhắn HOẶC Linh nhắn trước)
     "unanswered": 0,     # Số tin nhắn trước liên tiếp chưa được trả lời
-    "models": [],        # Model chọn bằng lệnh /model (rỗng = dùng danh sách mặc định LLM_MODELS)
 }
 remote = {"sha": None, "dirty": False}  # sha của file trên repo; dirty = có thay đổi chưa lưu được
 
@@ -213,9 +195,6 @@ def load_store():
             and m.get("role") in ("user", "assistant")
             and isinstance(m.get("content"), str)
         ]
-    models = data.get("models", [])
-    if isinstance(models, list):
-        store["models"] = [m for m in models if isinstance(m, str) and MODEL_ID_PATTERN.match(m)]
     for key, cast in (("last_user", float), ("last_event", float), ("unanswered", int)):
         try:
             store[key] = cast(data.get(key, store[key]))
@@ -290,7 +269,7 @@ def send_typing(chat_id):
 
 
 # ============================================================
-# LLM API (NVIDIA NIM)
+# AI: OPENROUTER (chính) -> DEEPSEEK (dự phòng)
 # ============================================================
 # Các mẫu nhận diện câu trả lời "vô nghĩa" do model sinh lỗi
 CJK_PATTERN = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")  # chữ Trung/Nhật/Hàn
@@ -334,71 +313,85 @@ def trim_incomplete(text):
     return text
 
 
-THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+# Thứ tự gọi từ trên xuống. Nhà cung cấp nào chưa có khóa thì bỏ qua.
+# "extra" = tham số tắt chế độ suy nghĩ (mỗi bên đặt tên khác nhau): suy nghĩ làm chậm,
+# tốn token và dễ tiêu hết max_tokens -> chat nhập vai cần tắt hẳn.
+PROVIDERS = [
+    provider for provider in (
+        {
+            "name": "OpenRouter",
+            "url": OPENROUTER_URL,
+            "key": OPENROUTER_API_KEY,
+            "model": OPENROUTER_MODEL,
+            "extra": {"reasoning": {"effort": "none"}},
+        },
+        {
+            "name": "DeepSeek",
+            "url": DEEPSEEK_URL,
+            "key": DEEPSEEK_API_KEY,
+            "model": DEEPSEEK_MODEL,
+            "extra": {"thinking": {"type": "disabled"}},
+        },
+    ) if provider["key"]
+]
 
 
-def strip_thinking(text):
-    """Bỏ phần 'suy nghĩ' nếu model trả lẫn trong content (thẻ <think>...</think>)."""
-    text = THINK_BLOCK.sub("", text)
-    if re.search(r"</think>", text, re.IGNORECASE):    # Chỉ còn thẻ đóng: phần sau thẻ mới là câu trả lời
-        text = re.split(r"</think>", text, flags=re.IGNORECASE)[-1]
-    if re.search(r"<think>", text, re.IGNORECASE):     # Thẻ mở mà không đóng: model bị cắt giữa lúc đang nghĩ
-        text = re.split(r"<think>", text, flags=re.IGNORECASE)[0]
-    return text.strip()
+def error_message(data):
+    """Lấy thông báo lỗi trong JSON API trả về (không có thì trả chuỗi rỗng)."""
+    if not isinstance(data, dict):
+        return ""
+    error = data.get("error")
+    reason = (error.get("message") if isinstance(error, dict) else None) \
+        or data.get("message") or data.get("detail") or ""
+    return str(reason)[:200]
 
 
-def model_chain():
-    """Thứ tự thử model: lựa chọn đang lưu (đổi bằng /model) trước, rồi tới danh sách mặc định LLM_MODELS."""
-    chain = []
-    for name in store["models"] + LLM_MODELS:
-        if name not in chain:
-            chain.append(name)
-    return chain
-
-
-def check_llm_response(resp, model):
-    """Nếu NIM trả lỗi HTTP thì ghi rõ lý do (vd: model không tồn tại, hết hạn mức) rồi ném lỗi."""
+def check_response(name, resp):
+    """Nếu API trả lỗi HTTP thì ghi rõ lý do (vd: Model Not Exist, Content Exists Risk) rồi ném lỗi."""
     if resp.status_code < 400:
         return
-    reason = ""
     try:
-        data = resp.json()
-        if isinstance(data, dict):
-            error = data.get("error")
-            reason = (error.get("message") if isinstance(error, dict) else None) \
-                or data.get("message") or data.get("detail") or ""
+        reason = error_message(resp.json())
     except ValueError:
-        pass
+        reason = ""
     # Thông báo lỗi của API là thông tin hệ thống (không chứa nội dung chat), cắt ngắn cho gọn
-    logging.error("NIM HTTP %s (%s): %s", resp.status_code, model, str(reason or resp.text)[:200])
+    logging.error("%s HTTP %s: %s", name, resp.status_code, reason or resp.text[:200])
     resp.raise_for_status()
 
 
-def call_model(model, messages):
+def call_provider(provider, messages):
     """
-    Gọi MỘT model. Câu trả lời lỗi/vô nghĩa bị loại và thử lại 1 lần với nhiệt độ thấp hơn.
-    Lỗi HTTP/timeout ném exception ngay (không thử lại cùng model) để call_llm chuyển sang model dự phòng.
+    Gửi messages tới một nhà cung cấp. Câu trả lời lỗi/vô nghĩa bị loại và thử lại 1 lần
+    với nhiệt độ thấp hơn. Lỗi HTTP/timeout ném exception ngay để chuyển sang dự phòng.
     """
+    name = provider["name"]
     last_problem = "không rõ"
     for attempt in range(2):
         payload = {
-            "model": model,
+            "model": provider["model"],
             "messages": messages,
-            "temperature": 1.0 if attempt == 0 else 0.7,   # NIM chỉ nhận temperature 0-1; lần thử lại hạ xuống cho ổn định
-            "max_tokens": LLM_MAX_TOKENS,
+            "temperature": 1.1 if attempt == 0 else 0.7,   # Lần thử lại hạ nhiệt độ cho ổn định
+            "max_tokens": 1000,
             "stream": False,
         }
-        payload.update(LLM_EXTRA_BODY.get(model) or {})
+        payload.update(provider["extra"])
         headers = {
             "Content-Type": "application/json",
-            "Authorization": "Bearer {}".format(NVIDIA_API_KEY),
+            "Authorization": "Bearer {}".format(provider["key"]),
         }
 
-        # (5s kết nối, 60s chờ phản hồi) - quá hạn sẽ ném lỗi để call_llm chuyển model dự phòng
-        resp = session.post(NIM_URL, headers=headers, json=payload, timeout=(5, 60))
-        check_llm_response(resp, model)
-        choice = resp.json()["choices"][0]
-        content = strip_thinking(choice["message"].get("content") or "")
+        # (5s kết nối, 60s chờ phản hồi)
+        resp = session.post(provider["url"], headers=headers, json=payload, timeout=(5, 60))
+        check_response(name, resp)
+        data = resp.json()
+
+        # OpenRouter có thể trả HTTP 200 nhưng bên trong là lỗi (model phía sau bị sự cố)
+        choices = data.get("choices")
+        if not choices or choices[0].get("finish_reason") == "error":
+            raise ValueError("API không trả được câu trả lời. {}".format(error_message(data)))
+
+        choice = choices[0]
+        content = (choice["message"].get("content") or "").strip()
 
         # Bị cắt vì hết token -> bỏ câu dở dang ở cuối
         if choice.get("finish_reason") == "length":
@@ -410,29 +403,24 @@ def call_model(model, messages):
 
         # Log công khai: chỉ ghi lý do và độ dài, KHÔNG ghi nội dung
         last_problem = problem
-        logging.warning("Loại câu trả lời lỗi (%s) từ %s, lần %s, dài %s ký tự", problem, model, attempt + 1, len(content))
+        logging.warning("%s: loại câu trả lời lỗi (%s), lần %s, dài %s ký tự",
+                        name, problem, attempt + 1, len(content))
 
-    raise ValueError("{} trả lời lỗi 2 lần liền: {}".format(model, last_problem))
+    raise ValueError("trả lời lỗi 2 lần liền: {}".format(last_problem))
 
 
-def call_llm(messages):
-    """
-    Thử lần lượt từng model trong chuỗi; model nào lỗi (HTTP / timeout / trả lời vô nghĩa)
-    thì chuyển sang model kế tiếp. Tất cả đều lỗi -> ném exception: KHÔNG gửi, KHÔNG lưu vào bộ nhớ,
-    vòng lặp chính sẽ thử lại.
-    """
-    failed = []
-    for index, model in enumerate(model_chain()):
+def call_ai(messages):
+    """Thử lần lượt từng nhà cung cấp, trả về câu trả lời hợp lệ đầu tiên."""
+    for provider in PROVIDERS:
         try:
-            reply = call_model(model, messages)
+            reply = call_provider(provider, messages)
+            logging.info("Đã trả lời bằng %s", provider["name"])
+            return reply
         except Exception as e:
-            logging.error("Model %s lỗi: %s", model, e)
-            failed.append(model)
-            continue
-        if index > 0:
-            logging.warning("Đã dùng model dự phòng: %s", model)
-        return reply
-    raise RuntimeError("Tất cả model đều lỗi: {}".format(", ".join(failed)))
+            logging.warning("%s thất bại: %s", provider["name"], e)
+
+    # Tất cả đều lỗi -> ném exception: KHÔNG gửi, KHÔNG lưu vào bộ nhớ, vòng lặp chính sẽ thử lại
+    raise RuntimeError("Không nhà cung cấp AI nào trả lời được")
 
 
 def build_context(history):
@@ -452,11 +440,11 @@ def with_reminder(text):
     return (text + "\n\n" + STYLE_REMINDER) if STYLE_REMINDER else text
 
 
-def ask_llm(user_text, history):
+def ask_ai(user_text, history):
     """Trả lời tin nhắn mới của chủ nhân."""
     messages = build_context(history)
     messages.append({"role": "user", "content": with_reminder(user_text)})
-    return call_llm(messages)
+    return call_ai(messages)
 
 
 def generate_proactive(history, idle_hours):
@@ -464,7 +452,7 @@ def generate_proactive(history, idle_hours):
     messages = build_context(history)
     instruction = PROACTIVE_INSTRUCTION.replace("{hours}", str(idle_hours))
     messages.append({"role": "user", "content": with_reminder(instruction)})
-    return call_llm(messages)
+    return call_ai(messages)
 
 
 # ============================================================
@@ -540,41 +528,6 @@ def maybe_send_proactive():
 # ============================================================
 # XỬ LÝ TỪNG TIN NHẮN
 # ============================================================
-def handle_model_command(arg):
-    """
-    /model            -> xem chuỗi model đang dùng
-    /model <số|tên>   -> đặt model chính (số = vị trí trong danh sách đang hiện); model còn lại tự thành dự phòng
-    /model a b c      -> đặt thứ tự ưu tiên a, b, c (cách nhau bằng dấu cách hoặc dấu phẩy)
-    /model reset      -> về danh sách mặc định
-    Lựa chọn được lưu vào bộ nhớ nên các lượt chạy sau vẫn giữ.
-    """
-    arg = arg.strip()
-    if arg:
-        if arg.lower() == "reset":
-            store["models"] = []
-        else:
-            current = model_chain()
-            picked = []
-            for token in filter(None, re.split(r"[,\s]+", arg)):
-                if token.isdigit():
-                    index = int(token) - 1
-                    if not 0 <= index < len(current):
-                        return "Số {} không có trong danh sách. Gõ /model để xem.".format(token)
-                    token = current[index]
-                if not MODEL_ID_PATTERN.match(token):
-                    return "Tên model '{}' không hợp lệ. Dạng đúng: nhà-cung-cấp/tên-model.".format(token)
-                picked.append(token)
-            store["models"] = picked
-        push_state()
-
-    lines = ["Model đang dùng (ưu tiên trước, dự phòng sau):"]
-    lines += ["{}. {}".format(i, name) for i, name in enumerate(model_chain(), 1)]
-    lines.append("")
-    lines.append("Đổi: /model <số hoặc tên>, ví dụ /model 2 hoặc /model z-ai/glm-5.3-flash. "
-                 "Gõ /model reset để về mặc định.")
-    return "\n".join(lines)
-
-
 def handle_update(update):
     """
     Trả về True  nếu đã xử lý xong (hoặc bỏ qua hợp lệ) -> được phép sang tin kế tiếp.
@@ -613,17 +566,10 @@ def handle_update(update):
         send_message(chat_id, "Em quên hết rồi nè, mình bắt đầu lại từ đầu nhé anh 💕")
         return True
 
-    # Lệnh /model: xem hoặc đổi model AI
-    words = command.split()
-    if words and words[0].split("@")[0] == "/model":
-        parts = text.strip().split(None, 1)
-        send_message(chat_id, handle_model_command(parts[1] if len(parts) > 1 else ""))
-        return True
-
     send_typing(chat_id)
 
     history = load_history()                       # Đọc bộ nhớ
-    reply = ask_llm(text, history)                 # Gọi AI (lỗi sẽ ném exception ra ngoài)
+    reply = ask_ai(text, history)            # Gọi AI (lỗi sẽ ném exception ra ngoài)
     send_message(chat_id, reply)                   # Gửi trả lời về Telegram
 
     # Chỉ lưu vào bộ nhớ SAU KHI đã gửi thành công -> không bao giờ lưu nửa vời
@@ -661,21 +607,22 @@ def main():
         name for name, value in (
             ("TELEGRAM_BOT_TOKEN", TELEGRAM_BOT_TOKEN),
             ("CHAT_ID", CHAT_ID),
-            ("NVIDIA_API_KEY", NVIDIA_API_KEY),
             ("STATE_REPO", STATE_REPO),
             ("STATE_REPO_TOKEN", STATE_REPO_TOKEN),
         ) if not value
     ]
+    if not PROVIDERS:
+        missing.append("OPENROUTER_API_KEY hoặc DEEPSEEK_API_KEY")
     if missing:
         logging.error("Thiếu secret: %s", ", ".join(missing))
         return 1
 
     deadline = time.time() + RUN_SECONDS
     logging.info("=== Bot khởi động (chạy tối đa %s giây) ===", RUN_SECONDS)
+    logging.info("Thứ tự AI: %s", " -> ".join("{} ({})".format(p["name"], p["model"]) for p in PROVIDERS))
 
     if not startup_sync():
         return 1
-    logging.info("Model (ưu tiên -> dự phòng): %s", " -> ".join(model_chain()))
 
     # getUpdates không dùng chung được với Webhook, nên xóa webhook cũ (nếu có)
     for attempt in range(5):
