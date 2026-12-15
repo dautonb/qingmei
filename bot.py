@@ -63,7 +63,7 @@ PROACTIVE_INSTRUCTION = env("PROACTIVE_INSTRUCTION", DEFAULT_PROACTIVE_INSTRUCTI
 # HẰNG SỐ HỆ THỐNG
 # ============================================================
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-OPENROUTER_MODEL = env("OPENROUTER_MODEL", "z-ai/glm-5.3-flash:floor")
+OPENROUTER_MODEL = env("OPENROUTER_MODEL", "mistralai/mistral-nemo")
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 DEEPSEEK_MODEL = env("DEEPSEEK_MODEL", "deepseek-flash")   # "deepseek-chat" đã bị ngừng từ 24/07/2026
 GH_API = "https://api.github.com"
