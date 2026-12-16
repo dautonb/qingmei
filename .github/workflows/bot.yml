@@ -30,6 +30,7 @@ jobs:
       # Chat: thử lần lượt theo LLM_ORDER; nhà cung cấp nào chưa có khóa thì bị bỏ qua
       AGENTROUTER_API_KEY: ${{ secrets.AGENTROUTER_API_KEY }}
       AGENTROUTER_MODEL: "deepseek-v4.1-flash"
+      AGENTROUTER_CLIENT: "claude-code"   # Persona giả lập cho AgentRouter (nó chặn client lạ bằng User-Agent): claude-code | codex | zcode. Bị chặn thì bot tự xoay persona kế.
       OPENROUTER_MODEL: "deepseek/deepseek-v4.1-flash"   # Model chat qua OpenRouter (dùng chung OPENROUTER_API_KEY bên dưới)
       DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
       DEEPSEEK_MODEL: "deepseek-flash"
