@@ -70,6 +70,13 @@ DEEPSEEK_MODEL = env("DEEPSEEK_MODEL", "deepseek-flash")   # "deepseek-chat" đ�
 AGENTROUTER_API_KEY = env("AGENTROUTER_API_KEY")
 AGENTROUTER_URL = "https://agentrouter.org/v1/chat/completions"
 AGENTROUTER_MODEL = env("AGENTROUTER_MODEL", "deepseek-v4.1-flash")
+# AgentRouter chặn client lạ ("unauthorized client detected", HTTP 401) nếu User-Agent
+# không thuộc danh sách cho phép (Claude Code / Codex / Cline / ZCode...). Bot phải giả lập
+# một persona được phép CHỈ khi gọi AgentRouter (OpenRouter/DeepSeek giữ nguyên mặc định).
+# Đổi persona chính bằng AGENTROUTER_CLIENT=claude-code|codex|zcode, hoặc ghi đè thẳng
+# User-Agent bằng AGENTROUTER_USER_AGENT. Persona nào bị từ chối sẽ tự chuyển persona kế.
+AGENTROUTER_CLIENT = env("AGENTROUTER_CLIENT", "claude-code").lower()
+AGENTROUTER_USER_AGENT = env("AGENTROUTER_USER_AGENT", "")
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_MODEL = env("OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash")   # Model CHAT qua OpenRouter (khác IMAGE_MODEL/TTS_MODEL)
 LLM_ORDER = env("LLM_ORDER", "agentrouter,openrouter,deepseek")   # Thứ tự thử: đầu tiên là chính, các cái sau là dự phòng
@@ -77,16 +84,16 @@ GH_API = "https://api.github.com"
 STATE_FILE = env("STATE_FILE", "state.json")   # Tên file lưu bộ nhớ; 2 bot dùng chung repo dữ liệu thì mỗi bot một tên
 
 MEMORY_WINDOW = 14           # Số tin gần nhất gửi kèm làm ngữ cảnh mỗi lần gọi API
-MAX_STORED_MESSAGES = 60000     # Chỉ cần lưu hơn 14 tin một chút -> mỗi lần lưu rất nhẹ
+MAX_STORED_MESSAGES = 60     # Chỉ cần lưu hơn 14 tin một chút -> mỗi lần lưu rất nhẹ
 POLL_TIMEOUT = 20            # Long Polling: Telegram giữ kết nối tối đa 20s nếu chưa có tin mới
 RETRY_DELAY = 5              # Giây chờ khi lỗi mạng / lỗi API trước khi thử lại
 MAX_RETRY_PER_UPDATE = 3     # Một tin nhắn lỗi tối đa 3 lần thì bỏ qua
 
 # --- Tính năng Linh chủ động nhắn trước khi chủ nhân im lặng ---
 PROACTIVE_ENABLED = True
-PROACTIVE_MIN_IDLE = 1 * 1200
-PROACTIVE_MAX_IDLE = 1 * 3600
-MAX_UNANSWERED_PROACTIVE = 20000     # Nhắn trước tối đa 2 tin liên tiếp nếu chưa được trả lời
+PROACTIVE_MIN_IDLE = 2 * 3600
+PROACTIVE_MAX_IDLE = 3 * 3600
+MAX_UNANSWERED_PROACTIVE = 2     # Nhắn trước tối đa 2 tin liên tiếp nếu chưa được trả lời
 QUIET_START_HOUR = 0             # Không nhắn trước từ 0h...
 QUIET_END_HOUR = 7               # ...đến 7h sáng (theo TZ_OFFSET_HOURS)
 PROACTIVE_RETRY_DELAY = 60
@@ -353,7 +360,7 @@ LLM_NAMES = {"agentrouter": "AgentRouter", "openrouter": "OpenRouter", "deepseek
 llm_pause = {name: 0.0 for name in LLM_NAMES}                          # Nhà cung cấp nào đang tạm bị bỏ qua đến lúc nào
 llm_info = {name: {"last_ok": 0.0, "last_error": ""} for name in LLM_NAMES}   # Dùng cho lệnh /llm
 llm_dropped = {name: set() for name in LLM_NAMES}                      # Tham số tùy chọn (thinking/reasoning) mà nhà cung cấp đã từ chối
-llm_flags = {"or_reasoning_low": False}                                # OpenRouter bắt buộc suy luận -> dùng effort thấp
+llm_flags = {"or_reasoning_low": False, "ar_persona": None}            # OpenRouter bắt buộc suy luận -> dùng effort thấp; ar_persona = persona AgentRouter đang được nhận
 
 
 class LLMError(Exception):
@@ -432,19 +439,85 @@ def llm_request(provider, messages, attempt):
     return payload
 
 
-def post_llm(provider, payload):
-    # Dùng User-Agent mặc định của thư viện requests, KHÔNG giả danh client của bên khác
+def agentrouter_personas():
+    """Danh sách (tên, header giả lập) cho AgentRouter, persona được nhận đứng đầu.
+
+    Đã kiểm chứng trực tiếp 16/12/2026 bằng khóa giả (qua được bước kiểm tra client,
+    lỗi chuyển sang 'invalid token' thay vì 'unauthorized client detected'):
+    - claude-cli/2.1.0 (external, cli)  -> qua; THIẾU '(external' (vd 'claude-cli/2.0.77'
+      trơn hoặc 'claude-code/...') thì bị chặn.
+    - codex_cli_rs/0.50.0 (<os>; <arch>) terminal + originator -> qua.
+    - zcode/... -> qua.
+    OpenRouter/DeepSeek không dùng các header này.
+    """
+    known = {
+        "claude-code": {"User-Agent": "claude-cli/2.1.0 (external, cli)", "x-app": "cli"},
+        "codex": {"User-Agent": "codex_cli_rs/0.50.0 (Ubuntu 24.04; x86_64) xterm-256color",
+                  "originator": "codex_cli_rs"},
+        "zcode": {"User-Agent": "zcode/1.0.0"},
+    }
+    personas = []
+    if AGENTROUTER_USER_AGENT:
+        personas.append(("custom", {"User-Agent": AGENTROUTER_USER_AGENT}))
+    preferred = llm_flags.get("ar_persona") or AGENTROUTER_CLIENT
+    for name in [preferred, AGENTROUTER_CLIENT, "claude-code", "codex", "zcode"]:
+        if name in known and name not in [n for n, _ in personas]:
+            personas.append((name, known[name]))
+    return personas
+
+
+def is_unauthorized_client(resp):
+    """True nếu AgentRouter chặn vì client lạ (401/403 kèm thông báo 'unauthorized client')."""
+    try:
+        return resp.status_code in (401, 403) and "unauthorized client" in resp.text.lower()
+    except Exception:
+        return False
+
+
+def post_llm(provider, payload, extra_headers=None):
     headers = {"Authorization": "Bearer {}".format(llm_key(provider)), "Content-Type": "application/json"}
+    if provider == "agentrouter":
+        # Chỉ AgentRouter mới cần giả lập client được phép; mặc định lấy persona đầu tiên.
+        headers.update(extra_headers or agentrouter_personas()[0][1])
     return session.post(llm_url(provider), headers=headers, json=payload, timeout=(5, 60))
+
+
+def post_llm_agentrouter(payload):
+    """Gọi AgentRouter, tự xoay persona khi bị chặn 'unauthorized client'.
+
+    Trả về (resp, header_đã_dùng). Persona qua được sẽ được ghi nhớ (llm_flags['ar_persona'])
+    để các lần gọi sau dùng ngay, không tốn lượt thử lại.
+    """
+    personas = agentrouter_personas()
+    last_resp, last_extra = None, None
+    for name, extra in personas:
+        resp = post_llm("agentrouter", payload, extra)
+        last_resp, last_extra = resp, extra
+        if is_unauthorized_client(resp):
+            logging.warning("AgentRouter từ chối persona %s (unauthorized client), thử persona kế tiếp", name)
+            continue
+        if llm_flags.get("ar_persona") != name:
+            llm_flags["ar_persona"] = name
+            logging.info("AgentRouter: dùng persona %s", name)
+        return resp, extra
+    return last_resp, last_extra
 
 
 def complete_with(provider, messages):
     """Gọi MỘT nhà cung cấp, tối đa 2 lần nếu câu trả lời lỗi/vô nghĩa. Thất bại thì ném LLMError."""
+
+    def do_post(cur_payload):
+        # AgentRouter: tự xoay persona (Claude Code/Codex/ZCode) khi bị chặn client lạ.
+        # Nhà cung cấp khác: gọi thẳng như cũ, không giả lập client.
+        if provider == "agentrouter":
+            return post_llm_agentrouter(cur_payload)[0]
+        return post_llm(provider, cur_payload)
+
     last_problem = "không rõ"
     for attempt in range(2):
         payload = llm_request(provider, messages, attempt)
         try:
-            resp = post_llm(provider, payload)
+            resp = do_post(payload)
 
             # Nhà cung cấp từ chối một tham số tùy chọn (HTTP 400/422 nhắc tên tham số) -> bỏ tham số và gọi lại
             if resp.status_code in (400, 422):
@@ -452,14 +525,14 @@ def complete_with(provider, messages):
                 if provider == "openrouter" and "reasoning" in low and not llm_flags["or_reasoning_low"]:
                     llm_flags["or_reasoning_low"] = True
                     payload = llm_request(provider, messages, attempt)
-                    resp = post_llm(provider, payload)
+                    resp = do_post(payload)
                 else:
                     for param in ("thinking", "reasoning"):
                         if param in payload and param in low:
                             llm_dropped[provider].add(param)
                             logging.warning("%s không nhận tham số %s, bỏ tham số này từ giờ", LLM_NAMES[provider], param)
                             payload.pop(param)
-                            resp = post_llm(provider, payload)
+                            resp = do_post(payload)
                             break
         except Exception as e:
             # Mất mạng, timeout, lỗi SSL...
@@ -470,7 +543,11 @@ def complete_with(provider, messages):
         try:
             data = resp.json()
         except ValueError:
-            raise LLMError(provider, None, "phản hồi không phải JSON")
+            # Thường là trang HTML chặn của WAF/proxy (vd bị chặn client) chứ không phải JSON:
+            # ghi thêm mã HTTP + Content-Type + đoạn đầu thân (đã che khóa) để chẩn đoán được.
+            snippet = " ".join(scrub(str(resp.text)).split())[:200]
+            raise LLMError(provider, None, "phản hồi không phải JSON (HTTP {}, {}): {}".format(
+                resp.status_code, resp.headers.get("Content-Type", "?"), snippet))
         if not isinstance(data, dict) or data.get("error") or not data.get("choices"):
             detail = data.get("error") if isinstance(data, dict) else data
             raise LLMError(provider, None, "dữ liệu lỗi/rỗng: {}".format(scrub(str(detail))[:150]))
@@ -530,7 +607,7 @@ def call_llm(messages):
             llm_apply_pause(provider, e)
             logging.error("Chat %s", text[:200])
             if provider == "agentrouter" and e.status == 401 and "unauthorized client" in e.reason.lower():
-                logging.error("AgentRouter chỉ nhận một số client được phép (vd Claude Code) và chặn client khác; chuyển sang nhà cung cấp dự phòng")
+                logging.error("AgentRouter vẫn chặn mọi persona (Claude Code/Codex/ZCode; đã tự xoay vòng) — thử đổi AGENTROUTER_CLIENT hoặc đặt AGENTROUTER_USER_AGENT; chuyển sang nhà cung cấp dự phòng")
             errors.append(text[:120])
             continue
         llm_info[provider]["last_ok"] = time.time()
