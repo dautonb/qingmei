@@ -29,6 +29,13 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
+try:
+    # AgentRouter đứng sau Aliyun WAF: vân tay TLS mặc định của Python dễ bị trả trang
+    # thử thách HTML thay vì JSON. curl_cffi giả lập TLS của Chrome CHỈ cho AgentRouter.
+    from curl_cffi import requests as cffi_requests
+except ImportError:
+    cffi_requests = None
+
 
 # ============================================================
 # CẤU HÌNH - ĐỌC TỪ BIẾN MÔI TRƯỜNG (GitHub Secrets)
@@ -84,16 +91,16 @@ GH_API = "https://api.github.com"
 STATE_FILE = env("STATE_FILE", "state.json")   # Tên file lưu bộ nhớ; 2 bot dùng chung repo dữ liệu thì mỗi bot một tên
 
 MEMORY_WINDOW = 14           # Số tin gần nhất gửi kèm làm ngữ cảnh mỗi lần gọi API
-MAX_STORED_MESSAGES = 60000     # Chỉ cần lưu hơn 14 tin một chút -> mỗi lần lưu rất nhẹ
+MAX_STORED_MESSAGES = 60     # Chỉ cần lưu hơn 14 tin một chút -> mỗi lần lưu rất nhẹ
 POLL_TIMEOUT = 20            # Long Polling: Telegram giữ kết nối tối đa 20s nếu chưa có tin mới
 RETRY_DELAY = 5              # Giây chờ khi lỗi mạng / lỗi API trước khi thử lại
 MAX_RETRY_PER_UPDATE = 3     # Một tin nhắn lỗi tối đa 3 lần thì bỏ qua
 
 # --- Tính năng Linh chủ động nhắn trước khi chủ nhân im lặng ---
 PROACTIVE_ENABLED = True
-PROACTIVE_MIN_IDLE = 1 * 1800
-PROACTIVE_MAX_IDLE = 1 * 3600
-MAX_UNANSWERED_PROACTIVE = 20000     # Nhắn trước tối đa 2 tin liên tiếp nếu chưa được trả lời
+PROACTIVE_MIN_IDLE = 2 * 3600
+PROACTIVE_MAX_IDLE = 3 * 3600
+MAX_UNANSWERED_PROACTIVE = 2     # Nhắn trước tối đa 2 tin liên tiếp nếu chưa được trả lời
 QUIET_START_HOUR = 0             # Không nhắn trước từ 0h...
 QUIET_END_HOUR = 7               # ...đến 7h sáng (theo TZ_OFFSET_HOURS)
 PROACTIVE_RETRY_DELAY = 60
@@ -474,27 +481,35 @@ def is_unauthorized_client(resp):
         return False
 
 
+def is_waf_challenge(resp):
+    """True nếu Aliyun WAF trả trang thử thách HTML thay vì phản hồi JSON của API."""
+    ctype = resp.headers.get("Content-Type", "").lower()
+    text = resp.text[:4000].lower()
+    return "text/html" in ctype or "<!doctype html" in text or "aliyun_waf" in text or "acw_sc__v2" in text
+
+
 def post_llm(provider, payload, extra_headers=None):
     headers = {"Authorization": "Bearer {}".format(llm_key(provider)), "Content-Type": "application/json"}
     if provider == "agentrouter":
         # Chỉ AgentRouter mới cần giả lập client được phép; mặc định lấy persona đầu tiên.
         headers.update(extra_headers or agentrouter_personas()[0][1])
+        if cffi_requests is not None:
+            return cffi_requests.post(llm_url(provider), headers=headers, json=payload,
+                                      impersonate="chrome", timeout=60)
     return session.post(llm_url(provider), headers=headers, json=payload, timeout=(5, 60))
 
 
 def post_llm_agentrouter(payload):
-    """Gọi AgentRouter, tự xoay persona khi bị chặn 'unauthorized client'.
-
-    Trả về (resp, header_đã_dùng). Persona qua được sẽ được ghi nhớ (llm_flags['ar_persona'])
-    để các lần gọi sau dùng ngay, không tốn lượt thử lại.
-    """
+    """Gọi AgentRouter bằng TLS Chrome, xoay persona khi bị chặn client hoặc gặp WAF."""
     personas = agentrouter_personas()
     last_resp, last_extra = None, None
     for name, extra in personas:
         resp = post_llm("agentrouter", payload, extra)
         last_resp, last_extra = resp, extra
-        if is_unauthorized_client(resp):
-            logging.warning("AgentRouter từ chối persona %s (unauthorized client), thử persona kế tiếp", name)
+        if is_unauthorized_client(resp) or is_waf_challenge(resp):
+            reason = "unauthorized client" if is_unauthorized_client(resp) else "Aliyun WAF HTML"
+            logging.warning("AgentRouter từ chối persona %s (%s), thử persona kế tiếp", name, reason)
+            time.sleep(2)   # Tránh gọi dồn dập khi WAF đang thử thách client
             continue
         if llm_flags.get("ar_persona") != name:
             llm_flags["ar_persona"] = name
