@@ -1,2 +1,1 @@
 requests>=2.31
-curl_cffi>=0.7  # TLS giống Chrome cho AgentRouter, giảm trang thử thách Aliyun WAF

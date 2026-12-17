@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-bot.py - Linh Bot (chat: AgentRouter -> OpenRouter -> DeepSeek; voice + ảnh qua OpenRouter) chạy trên GitHub Actions (Long Polling).
+bot.py - Linh Bot (chat: SandBase -> TokenRouter; voice + ảnh qua OpenRouter) chạy trên GitHub Actions (Long Polling).
 
 Khác bản chạy trên laptop:
 - Mọi khóa bí mật và nội dung nhân vật đọc từ GitHub Secrets (repo public không lộ gì).
@@ -29,13 +29,6 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-try:
-    # AgentRouter đứng sau Aliyun WAF: vân tay TLS mặc định của Python dễ bị trả trang
-    # thử thách HTML thay vì JSON. curl_cffi giả lập TLS của Chrome CHỈ cho AgentRouter.
-    from curl_cffi import requests as cffi_requests
-except ImportError:
-    cffi_requests = None
-
 
 # ============================================================
 # CẤU HÌNH - ĐỌC TỪ BIẾN MÔI TRƯỜNG (GitHub Secrets)
@@ -47,7 +40,6 @@ def env(name, default=""):
 
 TELEGRAM_BOT_TOKEN = env("TELEGRAM_BOT_TOKEN")
 CHAT_ID = env("CHAT_ID")
-DEEPSEEK_API_KEY = env("DEEPSEEK_API_KEY")
 STATE_REPO = env("STATE_REPO")                  # Dạng "ten-github/linh-bot-data" (repo RIÊNG TƯ)
 STATE_REPO_TOKEN = env("STATE_REPO_TOKEN")      # Token quyền Contents: Read and write cho repo đó
 
@@ -72,35 +64,29 @@ PROACTIVE_INSTRUCTION = env("PROACTIVE_INSTRUCTION", DEFAULT_PROACTIVE_INSTRUCTI
 # ============================================================
 # HẰNG SỐ HỆ THỐNG
 # ============================================================
-DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
-DEEPSEEK_MODEL = env("DEEPSEEK_MODEL", "deepseek-flash")   # "deepseek-chat" đã bị ngừng từ 24/07/2026
-AGENTROUTER_API_KEY = env("AGENTROUTER_API_KEY")
-AGENTROUTER_URL = "https://agentrouter.org/v1/chat/completions"
-AGENTROUTER_MODEL = env("AGENTROUTER_MODEL", "deepseek-v4.1-flash")
-# AgentRouter chặn client lạ ("unauthorized client detected", HTTP 401) nếu User-Agent
-# không thuộc danh sách cho phép (Claude Code / Codex / Cline / ZCode...). Bot phải giả lập
-# một persona được phép CHỈ khi gọi AgentRouter (OpenRouter/DeepSeek giữ nguyên mặc định).
-# Đổi persona chính bằng AGENTROUTER_CLIENT=claude-code|codex|zcode, hoặc ghi đè thẳng
-# User-Agent bằng AGENTROUTER_USER_AGENT. Persona nào bị từ chối sẽ tự chuyển persona kế.
-AGENTROUTER_CLIENT = env("AGENTROUTER_CLIENT", "claude-code").lower()
-AGENTROUTER_USER_AGENT = env("AGENTROUTER_USER_AGENT", "")
+SANDBASE_API_KEY = env("SANDBASE_API_KEY")
+SANDBASE_URL = "https://api.sandbase.ai/v1/chat/completions"
+SANDBASE_MODEL = env("SANDBASE_MODEL", "deepseek/deepseek-v4.1-flash:free")
+TOKENROUTER_API_KEY = env("TOKENROUTER_API_KEY")
+TOKENROUTER_URL = "https://api.tokenrouter.com/v1/chat/completions"
+TOKENROUTER_MODEL = env("TOKENROUTER_MODEL", "deepseek/deepseek-v4.1-flash-1214-free")
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
-OPENROUTER_MODEL = env("OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash")   # Model CHAT qua OpenRouter (khác IMAGE_MODEL/TTS_MODEL)
-LLM_ORDER = env("LLM_ORDER", "agentrouter,openrouter,deepseek")   # Thứ tự thử: đầu tiên là chính, các cái sau là dự phòng
+OPENROUTER_MODEL = env("OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash")   # Chỉ dùng nếu tự thêm openrouter vào LLM_ORDER
+LLM_ORDER = env("LLM_ORDER", "sandbase,tokenrouter")   # SandBase chính, TokenRouter dự phòng
 GH_API = "https://api.github.com"
 STATE_FILE = env("STATE_FILE", "state.json")   # Tên file lưu bộ nhớ; 2 bot dùng chung repo dữ liệu thì mỗi bot một tên
 
 MEMORY_WINDOW = 14           # Số tin gần nhất gửi kèm làm ngữ cảnh mỗi lần gọi API
-MAX_STORED_MESSAGES = 60000     # Chỉ cần lưu hơn 14 tin một chút -> mỗi lần lưu rất nhẹ
+MAX_STORED_MESSAGES = 60     # Chỉ cần lưu hơn 14 tin một chút -> mỗi lần lưu rất nhẹ
 POLL_TIMEOUT = 20            # Long Polling: Telegram giữ kết nối tối đa 20s nếu chưa có tin mới
 RETRY_DELAY = 5              # Giây chờ khi lỗi mạng / lỗi API trước khi thử lại
 MAX_RETRY_PER_UPDATE = 3     # Một tin nhắn lỗi tối đa 3 lần thì bỏ qua
 
 # --- Tính năng Linh chủ động nhắn trước khi chủ nhân im lặng ---
 PROACTIVE_ENABLED = True
-PROACTIVE_MIN_IDLE = 1 * 1800
-PROACTIVE_MAX_IDLE = 1 * 3600
-MAX_UNANSWERED_PROACTIVE = 20000     # Nhắn trước tối đa 2 tin liên tiếp nếu chưa được trả lời
+PROACTIVE_MIN_IDLE = 2 * 3600
+PROACTIVE_MAX_IDLE = 3 * 3600
+MAX_UNANSWERED_PROACTIVE = 2     # Nhắn trước tối đa 2 tin liên tiếp nếu chưa được trả lời
 QUIET_START_HOUR = 0             # Không nhắn trước từ 0h...
 QUIET_END_HOUR = 7               # ...đến 7h sáng (theo TZ_OFFSET_HOURS)
 PROACTIVE_RETRY_DELAY = 60
@@ -138,7 +124,7 @@ class RedactFormatter(logging.Formatter):
 
     def format(self, record):
         text = super().format(record)
-        for secret in (TELEGRAM_BOT_TOKEN, DEEPSEEK_API_KEY, STATE_REPO_TOKEN, OPENROUTER_API_KEY, AGENTROUTER_API_KEY):
+        for secret in (TELEGRAM_BOT_TOKEN, TOKENROUTER_API_KEY, STATE_REPO_TOKEN, OPENROUTER_API_KEY, SANDBASE_API_KEY):
             if secret:
                 text = text.replace(secret, "***")
         return text
@@ -317,7 +303,7 @@ def send_typing(chat_id):
 
 
 # ============================================================
-# CHAT LLM (AgentRouter -> OpenRouter -> DeepSeek)
+# CHAT LLM (SandBase -> TokenRouter)
 # ============================================================
 # Các mẫu nhận diện câu trả lời "vô nghĩa" do model sinh lỗi
 CJK_PATTERN = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")  # chữ Trung/Nhật/Hàn
@@ -363,11 +349,11 @@ def trim_incomplete(text):
 
 THINK_BLOCK = re.compile(r"<think>.*?</think>", re.S | re.I)   # Phòng model lỡ in phần suy nghĩ vào nội dung
 
-LLM_NAMES = {"agentrouter": "AgentRouter", "openrouter": "OpenRouter", "deepseek": "DeepSeek"}
+LLM_NAMES = {"sandbase": "SandBase", "openrouter": "OpenRouter", "tokenrouter": "TokenRouter"}
 llm_pause = {name: 0.0 for name in LLM_NAMES}                          # Nhà cung cấp nào đang tạm bị bỏ qua đến lúc nào
 llm_info = {name: {"last_ok": 0.0, "last_error": ""} for name in LLM_NAMES}   # Dùng cho lệnh /llm
 llm_dropped = {name: set() for name in LLM_NAMES}                      # Tham số tùy chọn (thinking/reasoning) mà nhà cung cấp đã từ chối
-llm_flags = {"or_reasoning_low": False, "ar_persona": None}            # OpenRouter bắt buộc suy luận -> dùng effort thấp; ar_persona = persona AgentRouter đang được nhận
+llm_flags = {"or_reasoning_low": False}                                # Chỉ dùng nếu tự bật OpenRouter trong LLM_ORDER
 
 
 class LLMError(Exception):
@@ -382,22 +368,22 @@ class LLMError(Exception):
 
 def scrub(text):
     """Che mọi khóa bí mật trong một đoạn văn bản."""
-    for secret in (TELEGRAM_BOT_TOKEN, DEEPSEEK_API_KEY, STATE_REPO_TOKEN, OPENROUTER_API_KEY, AGENTROUTER_API_KEY):
+    for secret in (TELEGRAM_BOT_TOKEN, TOKENROUTER_API_KEY, STATE_REPO_TOKEN, OPENROUTER_API_KEY, SANDBASE_API_KEY):
         if secret:
             text = text.replace(secret, "***")
     return text
 
 
 def llm_key(provider):
-    return {"agentrouter": AGENTROUTER_API_KEY, "openrouter": OPENROUTER_API_KEY, "deepseek": DEEPSEEK_API_KEY}[provider]
+    return {"sandbase": SANDBASE_API_KEY, "openrouter": OPENROUTER_API_KEY, "tokenrouter": TOKENROUTER_API_KEY}[provider]
 
 
 def llm_model(provider):
-    return {"agentrouter": AGENTROUTER_MODEL, "openrouter": OPENROUTER_MODEL, "deepseek": DEEPSEEK_MODEL}[provider]
+    return {"sandbase": SANDBASE_MODEL, "openrouter": OPENROUTER_MODEL, "tokenrouter": TOKENROUTER_MODEL}[provider]
 
 
 def llm_url(provider):
-    return {"agentrouter": AGENTROUTER_URL, "openrouter": OPENROUTER_CHAT_URL, "deepseek": DEEPSEEK_URL}[provider]
+    return {"sandbase": SANDBASE_URL, "openrouter": OPENROUTER_CHAT_URL, "tokenrouter": TOKENROUTER_URL}[provider]
 
 
 def llm_order():
@@ -427,7 +413,7 @@ def llm_error_text(resp):
 
 def llm_request(provider, messages, attempt):
     """Dựng payload cho từng nhà cung cấp. attempt 0 = lần đầu, 1 = lần thử lại với nhiệt độ thấp hơn."""
-    temperature = {"agentrouter": (1.0, 0.7), "openrouter": (0.9, 0.7), "deepseek": (1.0, 0.7)}[provider][attempt]
+    temperature = {"sandbase": (1.0, 0.7), "openrouter": (0.9, 0.7), "tokenrouter": (1.0, 0.7)}[provider][attempt]
     payload = {
         "model": llm_model(provider),
         "messages": messages,
@@ -439,93 +425,23 @@ def llm_request(provider, messages, attempt):
         # Model lai suy luận: tắt suy luận cho nhanh/rẻ. Nếu endpoint bắt buộc suy luận thì dùng mức thấp, ẩn phần suy nghĩ.
         payload["reasoning"] = {"effort": "low", "exclude": True} if llm_flags["or_reasoning_low"] else {"enabled": False}
     else:
-        # DeepSeek (trực tiếp hoặc qua AgentRouter): model V4 mặc định BẬT chế độ suy nghĩ -> tắt hẳn
+        # TokenRouter (trực tiếp hoặc qua SandBase): model V4 mặc định BẬT chế độ suy nghĩ -> tắt hẳn
         payload["thinking"] = {"type": "disabled"}
     for param in llm_dropped[provider]:
         payload.pop(param, None)   # Bỏ tham số mà nhà cung cấp này đã từ chối trước đó
     return payload
 
 
-def agentrouter_personas():
-    """Danh sách (tên, header giả lập) cho AgentRouter, persona được nhận đứng đầu.
-
-    Đã kiểm chứng trực tiếp 16/12/2026 bằng khóa giả (qua được bước kiểm tra client,
-    lỗi chuyển sang 'invalid token' thay vì 'unauthorized client detected'):
-    - claude-cli/2.1.0 (external, cli)  -> qua; THIẾU '(external' (vd 'claude-cli/2.0.77'
-      trơn hoặc 'claude-code/...') thì bị chặn.
-    - codex_cli_rs/0.50.0 (<os>; <arch>) terminal + originator -> qua.
-    - zcode/... -> qua.
-    OpenRouter/DeepSeek không dùng các header này.
-    """
-    known = {
-        "claude-code": {"User-Agent": "claude-cli/2.1.0 (external, cli)", "x-app": "cli"},
-        "codex": {"User-Agent": "codex_cli_rs/0.50.0 (Ubuntu 24.04; x86_64) xterm-256color",
-                  "originator": "codex_cli_rs"},
-        "zcode": {"User-Agent": "zcode/1.0.0"},
-    }
-    personas = []
-    if AGENTROUTER_USER_AGENT:
-        personas.append(("custom", {"User-Agent": AGENTROUTER_USER_AGENT}))
-    preferred = llm_flags.get("ar_persona") or AGENTROUTER_CLIENT
-    for name in [preferred, AGENTROUTER_CLIENT, "claude-code", "codex", "zcode"]:
-        if name in known and name not in [n for n, _ in personas]:
-            personas.append((name, known[name]))
-    return personas
-
-
-def is_unauthorized_client(resp):
-    """True nếu AgentRouter chặn vì client lạ (401/403 kèm thông báo 'unauthorized client')."""
-    try:
-        return resp.status_code in (401, 403) and "unauthorized client" in resp.text.lower()
-    except Exception:
-        return False
-
-
-def is_waf_challenge(resp):
-    """True nếu Aliyun WAF trả trang thử thách HTML thay vì phản hồi JSON của API."""
-    ctype = resp.headers.get("Content-Type", "").lower()
-    text = resp.text[:4000].lower()
-    return "text/html" in ctype or "<!doctype html" in text or "aliyun_waf" in text or "acw_sc__v2" in text
-
-
-def post_llm(provider, payload, extra_headers=None):
+def post_llm(provider, payload):
+    """Gọi API OpenAI-compatible bằng Bearer key; không giả lập client."""
     headers = {"Authorization": "Bearer {}".format(llm_key(provider)), "Content-Type": "application/json"}
-    if provider == "agentrouter":
-        # Chỉ AgentRouter mới cần giả lập client được phép; mặc định lấy persona đầu tiên.
-        headers.update(extra_headers or agentrouter_personas()[0][1])
-        if cffi_requests is not None:
-            return cffi_requests.post(llm_url(provider), headers=headers, json=payload,
-                                      impersonate="chrome", timeout=60)
     return session.post(llm_url(provider), headers=headers, json=payload, timeout=(5, 60))
-
-
-def post_llm_agentrouter(payload):
-    """Gọi AgentRouter bằng TLS Chrome, xoay persona khi bị chặn client hoặc gặp WAF."""
-    personas = agentrouter_personas()
-    last_resp, last_extra = None, None
-    for name, extra in personas:
-        resp = post_llm("agentrouter", payload, extra)
-        last_resp, last_extra = resp, extra
-        if is_unauthorized_client(resp) or is_waf_challenge(resp):
-            reason = "unauthorized client" if is_unauthorized_client(resp) else "Aliyun WAF HTML"
-            logging.warning("AgentRouter từ chối persona %s (%s), thử persona kế tiếp", name, reason)
-            time.sleep(2)   # Tránh gọi dồn dập khi WAF đang thử thách client
-            continue
-        if llm_flags.get("ar_persona") != name:
-            llm_flags["ar_persona"] = name
-            logging.info("AgentRouter: dùng persona %s", name)
-        return resp, extra
-    return last_resp, last_extra
 
 
 def complete_with(provider, messages):
     """Gọi MỘT nhà cung cấp, tối đa 2 lần nếu câu trả lời lỗi/vô nghĩa. Thất bại thì ném LLMError."""
 
     def do_post(cur_payload):
-        # AgentRouter: tự xoay persona (Claude Code/Codex/ZCode) khi bị chặn client lạ.
-        # Nhà cung cấp khác: gọi thẳng như cũ, không giả lập client.
-        if provider == "agentrouter":
-            return post_llm_agentrouter(cur_payload)[0]
         return post_llm(provider, cur_payload)
 
     last_problem = "không rõ"
@@ -621,8 +537,6 @@ def call_llm(messages):
             llm_info[provider]["last_error"] = text[:160]
             llm_apply_pause(provider, e)
             logging.error("Chat %s", text[:200])
-            if provider == "agentrouter" and e.status == 401 and "unauthorized client" in e.reason.lower():
-                logging.error("AgentRouter vẫn chặn mọi persona (Claude Code/Codex/ZCode; đã tự xoay vòng) — thử đổi AGENTROUTER_CLIENT hoặc đặt AGENTROUTER_USER_AGENT; chuyển sang nhà cung cấp dự phòng")
             errors.append(text[:120])
             continue
         llm_info[provider]["last_ok"] = time.time()
@@ -638,7 +552,7 @@ def llm_status_text():
     order = llm_order()
     lines = ["Trạng thái chat:"]
     if not order:
-        lines.append("• CHƯA có khóa nào (cần AGENTROUTER_API_KEY, OPENROUTER_API_KEY hoặc DEEPSEEK_API_KEY)")
+        lines.append("• CHƯA có khóa nào (cần SANDBASE_API_KEY hoặc TOKENROUTER_API_KEY)")
     for i, provider in enumerate(order):
         info = llm_info[provider]
         parts = ["{} ({})".format(llm_model(provider), "chính" if i == 0 else "dự phòng")]
@@ -828,7 +742,7 @@ def media_blocked(kind):
 
 def media_note_error(kind, message):
     """Lưu lý do lỗi gần nhất của voice/ảnh để lệnh /media hiển thị (đã che khóa bí mật)."""
-    for secret in (TELEGRAM_BOT_TOKEN, DEEPSEEK_API_KEY, STATE_REPO_TOKEN, OPENROUTER_API_KEY, AGENTROUTER_API_KEY):
+    for secret in (TELEGRAM_BOT_TOKEN, TOKENROUTER_API_KEY, STATE_REPO_TOKEN, OPENROUTER_API_KEY, SANDBASE_API_KEY):
         if secret:
             message = message.replace(secret, "***")
     media_info[kind]["last_error"] = message[:160]
@@ -1251,12 +1165,12 @@ def main():
         name for name, value in (
             ("TELEGRAM_BOT_TOKEN", TELEGRAM_BOT_TOKEN),
             ("CHAT_ID", CHAT_ID),
-            ("khóa chat (AGENTROUTER_API_KEY, OPENROUTER_API_KEY hoặc DEEPSEEK_API_KEY)",
-             AGENTROUTER_API_KEY or OPENROUTER_API_KEY or DEEPSEEK_API_KEY),
             ("STATE_REPO", STATE_REPO),
             ("STATE_REPO_TOKEN", STATE_REPO_TOKEN),
         ) if not value
     ]
+    if not llm_order():
+        missing.append("khóa chat (SANDBASE_API_KEY hoặc TOKENROUTER_API_KEY)")
     if missing:
         logging.error("Thiếu secret: %s", ", ".join(missing))
         return 1
