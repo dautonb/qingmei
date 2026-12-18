@@ -66,7 +66,7 @@ PROACTIVE_INSTRUCTION = env("PROACTIVE_INSTRUCTION", DEFAULT_PROACTIVE_INSTRUCTI
 # ============================================================
 SANDBASE_API_KEY = env("SANDBASE_API_KEY")
 SANDBASE_URL = "https://api.sandbase.ai/v1/chat/completions"
-SANDBASE_MODEL = env("SANDBASE_MODEL", "deepseek/deepseek-v4.1-flash:free")
+SANDBASE_MODEL = env("SANDBASE_MODEL", "deepseek/deepseek-v4.1-flash-1214:free")
 TOKENROUTER_API_KEY = env("TOKENROUTER_API_KEY")
 TOKENROUTER_URL = "https://api.tokenrouter.com/v1/chat/completions"
 TOKENROUTER_MODEL = env("TOKENROUTER_MODEL", "deepseek/deepseek-v4.1-flash-1214-free")
